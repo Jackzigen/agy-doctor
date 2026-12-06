@@ -147,6 +147,63 @@ def check_egress() -> dict:
     return out
 
 
+# ---------- A2b: per-domain egress chain via Clash/mihomo API ----------
+
+CLASH_SOCKET_CANDIDATES = [
+    "/var/run/clash-verge-service/users/501/verge-mihomo.sock",
+    "/var/folders/verge-mihomo.sock",
+]
+
+
+def _unix_api(path: str, secret: str | None) -> dict | None:
+    """GET /connections over a mihomo unix socket. Returns parsed JSON or None."""
+    import http.client
+
+    class UnixHTTP(http.client.HTTPConnection):
+        def __init__(self, sock_path):
+            super().__init__("localhost")
+            self._sock_path = sock_path
+
+        def connect(self):
+            import socket as _s
+
+            s = _s.socket(_s.AF_UNIX, _s.SOCK_STREAM)
+            s.connect(self._sock_path)
+            self.sock = s
+
+    for cand in CLASH_SOCKET_CANDIDATES:
+        try:
+            conn = UnixHTTP(cand)
+            headers = {"Authorization": f"Bearer {secret}"} if secret else {}
+            conn.request("GET", path, headers=headers)
+            resp = conn.getresponse()
+            body = resp.read().decode()
+            conn.close()
+            return json.loads(body)
+        except Exception:
+            continue
+    return None
+
+
+def check_domain_chains(hosts: list[str], secret: str | None = None) -> dict:
+    """Fire one connection per host through the mixed port, then read the live
+    connections table for the actual chain (rule → group → node). This is the
+    only truthful egress answer under split-tunnel rules."""
+    out = {}
+    for host in hosts:
+        sh(f"curl -s --max-time 6 -x http://127.0.0.1:7897 -o /dev/null https://{host}/", timeout=8)
+    data = _unix_api("/connections", secret)
+    if not data:
+        return {"skipped": "mihomo/clash unix API not reachable"}
+    chains = {}
+    for conn in data.get("connections", []) or []:
+        host = (conn.get("metadata") or {}).get("host", "")
+        if host in hosts and host not in chains:
+            chains[host] = {"chain": conn.get("chains") or [], "rule": conn.get("rule"), "rulePayload": conn.get("rulePayload")}
+    out["chains"] = chains
+    return out
+
+
 # ---------- A3 Google's view ----------
 
 def check_google_view(proxy_args: str) -> dict:
@@ -286,6 +343,14 @@ def verdict(data: dict) -> dict:
             v["notes"].append(f"{host} 直连不通但走系统代理可达——客户端进程可能没走代理")
             break
 
+    # Domain-chain cross-check: the node the AI domain actually rides through.
+    chains = (data.get("domain_chains") or {}).get("chains") or {}
+    for host, info in chains.items():
+        chain = info.get("chain") or []
+        if chain:
+            node = chain[0]
+            if re.search(r"HK|HK-|香港", node, re.I) and country and not any(c in country for c in ("Hong Kong", "China")):
+                v["notes"].append(f"注意：{host} 实际经 {node} 出口，与 Google 判定 {country} 不一致——分流规则与真实出口需对表")
     if not v["classes"]:
         v["notes"].append("网络层自动检测未命中 F1-F4；若你仍报错，多半在账号/缓存层（F5-F7）或配额（F8）")
         v["ask_user"] = [
@@ -311,6 +376,10 @@ def main() -> int:
     data["endpoints"] = check_endpoints(pargs)
     data["dns"] = check_dns(pargs)
     data["local_state"] = check_local_state()
+    # Per-domain egress chains (truth under split-tunnel rules)
+    rc_s, secret_out = sh("grep '^secret:' ~/Library/Application\\ Support/io.github.clash-verge-rev.clash-verge-rev/config.yaml 2>/dev/null | awk '{print $2}'")
+    secret = secret_out.strip().strip('"') or None
+    data["domain_chains"] = check_domain_chains(["gemini.google.com", "cloudcode-pa.googleapis.com"], secret)
     if args.check_api:
         data["api"] = check_api(True)
     data["verdict"] = verdict(data)
